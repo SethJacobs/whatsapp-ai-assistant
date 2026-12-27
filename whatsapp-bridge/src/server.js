@@ -1,6 +1,7 @@
 const express = require('express');
 const WhatsAppClient = require('./whatsapp-client');
 const logger = require('./logger');
+const auth = require('./middleware/auth');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -8,6 +9,7 @@ const PORT = process.env.PORT || 3000;
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use(auth);
 
 // Initialize WhatsApp client
 const whatsappClient = new WhatsAppClient();
@@ -17,11 +19,13 @@ const sendRoute = require('./routes/send')(whatsappClient);
 const qrRoute = require('./routes/qr')(whatsappClient);
 const webhookRoute = require('./routes/webhook')(whatsappClient);
 const healthRoute = require('./routes/health')(whatsappClient);
+const chatsRoute = require('./routes/chats')(whatsappClient);
 
 app.use('/bridge/send', sendRoute);
 app.use('/bridge/qr', qrRoute);
 app.use('/bridge/webhook', webhookRoute);
 app.use('/bridge/health', healthRoute);
+app.use('/bridge/chats', chatsRoute);
 
 // Root endpoint
 app.get('/', (req, res) => {
@@ -32,7 +36,10 @@ app.get('/', (req, res) => {
             send: 'POST /bridge/send',
             qr: 'GET /bridge/qr',
             webhook: 'POST /bridge/webhook',
-            health: 'GET /bridge/health'
+            health: 'GET /bridge/health',
+            chats: 'GET /bridge/chats',
+            messages: 'GET /bridge/chats/:id/messages',
+            search: 'GET /bridge/chats/search/messages?q='
         }
     });
 });
