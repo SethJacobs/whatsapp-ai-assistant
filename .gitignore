@@ -27,8 +27,9 @@ yarn-error.log*
 *.key
 
 # WhatsApp sessions
-.wwebjs_auth/
-.wwebjs_cache/
+.wwebjs_auth*/
+.wwebjs_cache*/
+*.bak-*
 
 # Database
 *.db

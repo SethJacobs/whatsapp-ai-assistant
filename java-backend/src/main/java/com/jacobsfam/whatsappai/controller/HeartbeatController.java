@@ -4,6 +4,7 @@ import com.jacobsfam.whatsappai.service.heartbeat.HeartbeatConfigLoader;
 import com.jacobsfam.whatsappai.service.heartbeat.HeartbeatScheduler;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -15,6 +16,7 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/heartbeat")
 @Slf4j
+@ConditionalOnProperty(name = "heartbeat.enabled", havingValue = "true")
 public class HeartbeatController {
 
     @Autowired

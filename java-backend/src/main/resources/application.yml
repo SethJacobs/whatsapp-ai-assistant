@@ -53,7 +53,7 @@ tools:
 
 # Heartbeat configuration
 heartbeat:
-  enabled: ${HEARTBEAT_ENABLED:true}
+  enabled: ${HEARTBEAT_ENABLED:false}  # Off by default: checks raised false alarms
   config-file: ${HEARTBEAT_CONFIG_FILE:/home/pi/ezra-heartbeat/HEARTBEAT.md}
   scheduler-interval: ${HEARTBEAT_INTERVAL:600000}  # 10 minutes in milliseconds
   failure-threshold: ${HEARTBEAT_FAILURE_THRESHOLD:3}  # Escalate after 3 consecutive failures

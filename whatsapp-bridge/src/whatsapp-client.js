@@ -2,6 +2,7 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
 const logger = require('./logger');
+const { isSelfChat, RecentSends, userPart } = require('./message-filter');
 
 class WhatsAppClient {
     constructor() {
@@ -9,7 +10,8 @@ class WhatsAppClient {
         this.qrCode = null;
         this.isReady = false;
         this.webhookUrl = null;
-        this.sentMessages = new Set(); // Track messages sent by bot
+        this.recentSends = new RecentSends(); // Messages sent through the bridge
+        this.selfUsers = new Set(); // Owner's own phone number and LID
         this.initializeClient();
     }
 
@@ -57,6 +59,7 @@ class WhatsAppClient {
             logger.info('WhatsApp client is ready!');
             this.isReady = true;
             this.qrCode = null;
+            this.loadSelfIds();
         });
 
         this.client.on('authenticated', () => {
@@ -77,26 +80,29 @@ class WhatsAppClient {
         });
 
         this.client.on('message_create', async (message) => {
-            // Handle fromMe messages (bot responses OR user self-messages)
-            if (message.fromMe) {
-                const messageKey = `${message.to}:${message.body}`;
+            if (!message.fromMe) return;
 
-                // Check if this is a message we sent (bot response)
-                if (this.sentMessages.has(messageKey)) {
-                    logger.debug('Bot response sent:', message.body);
-                    return; // Don't forward bot responses
-                }
+            // Our own replies must not come back in as new messages
+            if (this.recentSends.has(message.body)) return;
 
-                // DEBUG: Log message properties to understand structure
-                const botNumber = this.client.info?.wid?.user;
-                logger.info(`[DEBUG] fromMe message - from: ${message.from}, to: ${message.to}, botNumber: ${botNumber}, body: ${message.body.substring(0, 50)}`);
+            // Only the owner's chat with themselves is meant for the assistant.
+            // Messages to other people and groups are never forwarded.
+            if (!isSelfChat(message, this.selfUsers)) return;
 
-                // For now, forward all fromMe messages (except bot responses)
-                // TODO: Filter to only self-messages once we understand the message structure
-                logger.debug('Forwarding fromMe message');
-                await this.handleIncomingMessage(message);
-            }
+            await this.handleIncomingMessage(message);
         });
+    }
+
+    async loadSelfIds() {
+        const wid = this.client.info?.wid;
+        if (!wid) return;
+        this.selfUsers.add(userPart(wid._serialized || wid.user));
+        try {
+            const res = await this.client.getContactLidAndPhone([wid._serialized]);
+            if (res?.[0]?.lid) this.selfUsers.add(userPart(res[0].lid));
+        } catch (error) {
+            logger.warn(`Could not look up own LID: ${error.message}`);
+        }
     }
 
     async handleIncomingMessage(message) {
@@ -189,15 +195,6 @@ class WhatsAppClient {
         }
         // Groups already have @g.us, so pass through as-is
 
-        // Track this message to prevent echo in message_create
-        const messageKey = `${chatId}:${message}`;
-        this.sentMessages.add(messageKey);
-
-        // Clean up after 5 seconds (message_create should fire immediately)
-        setTimeout(() => {
-            this.sentMessages.delete(messageKey);
-        }, 5000);
-
         // Resolve phone-number chats to LID for new contacts (WhatsApp LID migration)
         if (chatId.endsWith('@c.us')) {
             try {
@@ -205,7 +202,13 @@ class WhatsAppClient {
                 logger.info('LID resolve ' + JSON.stringify(res)); if (res && res[0] && res[0].lid) chatId = res[0].lid;
             } catch (e) { logger.warn('getNumberId failed: ' + e.message); }
         }
-        await this.client.sendMessage(chatId, message);
+
+        const settled = this.recentSends.track(message);
+        try {
+            await this.client.sendMessage(chatId, message);
+        } finally {
+            settled();
+        }
 
         const isGroup = chatId.includes('@g.us');
         logger.info(`Message sent to ${isGroup ? 'group' : 'individual'} ${chatId}`);
