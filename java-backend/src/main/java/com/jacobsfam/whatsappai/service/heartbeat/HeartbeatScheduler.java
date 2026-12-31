@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Service
 @Slf4j
-@ConditionalOnProperty(name = "heartbeat.enabled", havingValue = "true", matchIfMissing = true)
+@ConditionalOnProperty(name = "heartbeat.enabled", havingValue = "true")
 public class HeartbeatScheduler {
 
     @Autowired
