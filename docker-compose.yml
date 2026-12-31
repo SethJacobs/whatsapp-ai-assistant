@@ -16,6 +16,7 @@ services:
       - NODE_ENV=production
       - WEBHOOK_URL=http://java-backend:8081/webhook/message
       - LOG_LEVEL=info
+      - BRIDGE_API_TOKEN=${BRIDGE_API_TOKEN}
     networks:
       - whatsapp-ai
     healthcheck:
@@ -41,12 +42,15 @@ services:
     environment:
       - SPRING_PROFILES_ACTIVE=production
       - GATEWAY_BASE_URL=${GATEWAY_BASE_URL:-http://ai-gateway.local}
+      - BRIDGE_API_TOKEN=${BRIDGE_API_TOKEN}
       - ADMIN_PHONE=${ADMIN_PHONE}
       - ADDITIONAL_ADMIN_PHONES=${ADDITIONAL_ADMIN_PHONES:-}
       - DB_PATH=/app/data/whatsapp-ai.db
       - HOMEASSISTANT_URL=${HOMEASSISTANT_URL}
       - HOMEASSISTANT_TOKEN=${HOMEASSISTANT_TOKEN}
     user: "1000:1000"  # Run as pi user (UID 1000 on Raspberry Pi)
+    group_add:
+      - "991"   # Host docker group GID (owns /var/run/docker.sock) → lets Ezra reach Docker API
     networks:
       - whatsapp-ai
     depends_on:

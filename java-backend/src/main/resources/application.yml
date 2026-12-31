@@ -34,6 +34,7 @@ gateway:
 # WhatsApp Bridge configuration
 bridge:
   base-url: ${BRIDGE_BASE_URL:http://localhost:3000}
+  api-token: ${BRIDGE_API_TOKEN:}
 
 # Home Assistant configuration
 homeassistant:

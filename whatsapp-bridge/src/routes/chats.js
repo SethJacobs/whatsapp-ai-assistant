@@ -94,5 +94,18 @@ module.exports = (whatsappClient) => {
         }
     });
 
+    // POST /bridge/chats/:id/read  (mark chat as read)
+    router.post('/:id/read', async (req, res) => {
+        if (!ready(res)) return;
+        try {
+            const chat = await whatsappClient.client.getChatById(req.params.id);
+            const ok = await chat.sendSeen();
+            res.json({ chatId: req.params.id, markedRead: !!ok });
+        } catch (error) {
+            logger.error('Error marking chat read:', error);
+            res.status(500).json({ error: error.message });
+        }
+    });
+
     return router;
 };

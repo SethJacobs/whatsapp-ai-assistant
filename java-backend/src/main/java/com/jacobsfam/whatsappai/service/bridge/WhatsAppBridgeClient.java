@@ -15,12 +15,15 @@ public class WhatsAppBridgeClient {
 
     private final OkHttpClient httpClient;
     private final String baseUrl;
+    private final String apiToken;
     private final ObjectMapper objectMapper;
 
     public WhatsAppBridgeClient(
             @Value("${bridge.base-url}") String baseUrl,
+            @Value("${bridge.api-token:}") String apiToken,
             ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
+        this.apiToken = apiToken;
         this.objectMapper = objectMapper;
         this.httpClient = new OkHttpClient.Builder()
             .build();
@@ -35,8 +38,12 @@ public class WhatsAppBridgeClient {
 
             String json = objectMapper.writeValueAsString(payload);
 
-            Request request = new Request.Builder()
-                .url(baseUrl + "/bridge/send")
+            Request.Builder requestBuilder = new Request.Builder()
+                .url(baseUrl + "/bridge/send");
+            if (apiToken != null && !apiToken.isBlank()) {
+                requestBuilder.header("Authorization", "Bearer " + apiToken);
+            }
+            Request request = requestBuilder
                 .post(RequestBody.create(json, MediaType.get("application/json")))
                 .build();
 

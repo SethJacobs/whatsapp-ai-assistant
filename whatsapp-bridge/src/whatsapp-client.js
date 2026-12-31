@@ -20,6 +20,7 @@ class WhatsAppClient {
             }),
             puppeteer: {
                 headless: true,
+                protocolTimeout: 600000,
                 args: [
                     '--no-sandbox',
                     '--disable-setuid-sandbox',
@@ -133,17 +134,23 @@ class WhatsAppClient {
                 // Group message
                 const chat = await message.getChat();
                 const contact = await message.getContact();
+                // contact.id resolves to the real phone-based JID even when the
+                // raw message envelope uses a privacy LID (contact.number is
+                // misleadingly the LID itself, not the phone number - don't use it).
+                const resolvedParticipant = contact.id?._serialized || message.author;
 
                 payload.groupId = message.from;
                 payload.groupName = chat.name || 'Unknown Group';
-                payload.participant = message.author; // Sender's phone number
-                payload.name = contact.pushname || contact.name || message.author;
+                payload.participant = resolvedParticipant; // Sender's phone number
+                payload.name = contact.pushname || contact.name || resolvedParticipant;
 
-                logger.debug(`Group message: ${chat.name} from ${contact.pushname || message.author}`);
+                logger.debug(`Group message: ${chat.name} from ${contact.pushname || resolvedParticipant}`);
             } else {
                 // Individual message
                 const contact = await message.getContact();
-                payload.name = contact.pushname || contact.name || message.from;
+                const resolvedFrom = contact.id?._serialized || message.from;
+                payload.from = resolvedFrom;
+                payload.name = contact.pushname || contact.name || resolvedFrom;
             }
 
             const response = await fetch(this.webhookUrl, {
@@ -191,6 +198,13 @@ class WhatsAppClient {
             this.sentMessages.delete(messageKey);
         }, 5000);
 
+        // Resolve phone-number chats to LID for new contacts (WhatsApp LID migration)
+        if (chatId.endsWith('@c.us')) {
+            try {
+                const res = await this.client.getContactLidAndPhone([chatId]);
+                logger.info('LID resolve ' + JSON.stringify(res)); if (res && res[0] && res[0].lid) chatId = res[0].lid;
+            } catch (e) { logger.warn('getNumberId failed: ' + e.message); }
+        }
         await this.client.sendMessage(chatId, message);
 
         const isGroup = chatId.includes('@g.us');
