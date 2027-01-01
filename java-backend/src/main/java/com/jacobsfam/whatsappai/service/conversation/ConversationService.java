@@ -20,7 +20,7 @@ import java.util.stream.Collectors;
 @Slf4j
 public class ConversationService {
 
-    private static final int MAX_HISTORY_MESSAGES = 20;
+    private static final int MAX_HISTORY_MESSAGES = 10;
     private static final Duration SESSION_TIMEOUT = Duration.ofHours(2);
 
     @Autowired
@@ -36,10 +36,10 @@ public class ConversationService {
     public List<ChatMessage> getHistory(String phoneNumber) {
         List<ChatMessage> history = new ArrayList<>();
 
-        // Always start with system prompt
+        // Always start with system prompt (+ Muse handoff file if present, read fresh)
         ChatMessage systemMessage = new ChatMessage();
         systemMessage.setRole("system");
-        systemMessage.setContent(systemPrompt);
+        systemMessage.setContent(systemPrompt + handoffSuffix());
         history.add(systemMessage);
 
         try {
@@ -130,6 +130,25 @@ public class ConversationService {
 
     public void saveConversation(String phoneNumber, List<ChatMessage> messages) {
         saveExchange(phoneNumber, messages);
+    }
+
+    /** Muse -> Ezra handoff: /app/data/HANDOFF.md (env HANDOFF_FILE overrides).
+     *  Read fresh on every message so Muse can update it without restarting Ezra. */
+    private String handoffSuffix() {
+        try {
+            String path = System.getenv().getOrDefault("HANDOFF_FILE", "/app/data/HANDOFF.md");
+            java.nio.file.Path f = java.nio.file.Path.of(path);
+            if (java.nio.file.Files.isRegularFile(f)) {
+                String txt = java.nio.file.Files.readString(f);
+                if (!txt.isBlank()) {
+                    if (txt.length() > 8000) txt = txt.substring(0, 8000);
+                    return "\n\n## Muse handoff (current)\n" + txt;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Could not read HANDOFF.md: {}", e.getMessage());
+        }
+        return "";
     }
 
     private Conversation createNewConversation(String phoneNumber) {

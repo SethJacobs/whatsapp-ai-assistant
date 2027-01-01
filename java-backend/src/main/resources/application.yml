@@ -3,7 +3,9 @@ spring:
     name: whatsapp-ai
 
   datasource:
-    url: jdbc:sqlite:${DB_PATH:./data/whatsapp-ai.db}
+    url: jdbc:sqlite:${DB_PATH:./data/whatsapp-ai.db}?journal_mode=WAL&busy_timeout=10000&synchronous=NORMAL
+    hikari:
+      maximum-pool-size: 5  # WAL+busy_timeout handle writers; pool 1 blocked health/DB during long LLM tx (Jan 1)
     driver-class-name: org.sqlite.JDBC
 
   jpa:
@@ -29,7 +31,7 @@ server:
 # Gateway configuration
 gateway:
   base-url: ${GATEWAY_BASE_URL:http://ai-gateway.local}
-  timeout-seconds: 600  # 10 minutes - prefer waiting over timeout errors
+  timeout-seconds: 45  # per gateway call; hung call must not eat the 90s message deadline (Jan 1)
 
 # WhatsApp Bridge configuration
 bridge:

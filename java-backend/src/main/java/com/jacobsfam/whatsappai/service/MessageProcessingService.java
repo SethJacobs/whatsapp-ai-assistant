@@ -20,9 +20,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.nio.file.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
 
 /**
  * Service for async message processing with proper transaction management.
@@ -31,6 +36,13 @@ import java.util.UUID;
 @Service
 @Slf4j
 public class MessageProcessingService {
+
+    // Hard caps so a free model cannot loop tool calls forever (Jan 1 2027 incident:
+    // 16+ memory-tool rounds, never replied). A reply is ALWAYS sent.
+    static final int MAX_TOOL_ROUNDS = 1; // Ezra is Muse stand-in; 1 round max (Jan 1)
+    static final long MESSAGE_DEADLINE_MS = 150_000; // 45s tool round + 90s final answer
+    static final String FALLBACK_REPLY =
+        "I'm here \u2014 covering for Muse. The model timed out; ask me again.";
 
     @Autowired
     private WhatsAppBridgeClient bridgeClient;
@@ -134,6 +146,7 @@ public class MessageProcessingService {
 
         // Handle command
         if (routeResult.isCommand()) {
+            autoLog(messageText, routeResult.getResponse(), List.of(), false);
             return routeResult.getResponse();
         }
 
@@ -148,130 +161,175 @@ public class MessageProcessingService {
 
     private String processLlmMessage(WhatsAppMessage message, ExecutionContext context) {
         String userPhone = message.getFrom();
-        String messageText = message.getText();
+        long deadline = System.currentTimeMillis() + MESSAGE_DEADLINE_MS;
 
-        // Get or create conversation
+        consumeHandoffFreshFlag(userPhone);
         List<ChatMessage> history = conversationService.getConversationHistory(userPhone);
+        history.add(ChatMessage.user(message.getText()));
 
-        // Add user message to history
-        ChatMessage userMessage = ChatMessage.user(messageText);
-        history.add(userMessage);
+        Set<String> seenToolCalls = new HashSet<>();
+        List<String> toolsUsed = new ArrayList<>();
+        boolean fallbackUsed = false;
+        ChatMessage assistantMessage = null;
 
-        // Create chat request with tools
-        ChatCompletionRequest request = ChatCompletionRequest.builder()
-            .messages(history)
-            .tools(toolRegistry.getToolDefinitionsForGateway())
-            .build();
-
-        // Send to gateway
-        ChatCompletionResponse gatewayResponse = gatewayClient.chat(request);
-
-        // Check if LLM wants to use tools
-        ChatMessage assistantMessage = gatewayResponse.getFirstMessage();
-        if (assistantMessage.getToolCalls() != null && !assistantMessage.getToolCalls().isEmpty()) {
-            return handleToolCalls(message, history, gatewayResponse, context);
+        for (int round = 0; ; round++) {
+            boolean toolsAllowed = round < MAX_TOOL_ROUNDS
+                && System.currentTimeMillis() < deadline;
+            if (!toolsAllowed && round > 0) {
+                // Final forced-answer call: no tools offered.
+                history.add(ChatMessage.system(
+                    "Tool budget exhausted. Answer Seth now in plain text. "
+                    + "Do not request tools. Be brief and direct."));
+            }
+            ChatCompletionRequest.ChatCompletionRequestBuilder req =
+                ChatCompletionRequest.builder().messages(history);
+            if (toolsAllowed) {
+                req.tools(toolRegistry.getToolDefinitionsForGateway());
+            } else {
+                req.toolChoice("none");
+            }
+            try {
+                assistantMessage = gatewayClient.chat(req.build(), toolsAllowed ? 45 : 90).getFirstMessage();
+            } catch (Exception e) {
+                log.error("Gateway call failed round {}: {}", round, e.getMessage());
+                if (toolsAllowed) {
+                    // Tool round failed/timed out: still try forced final answer.
+                    continue;
+                }
+                fallbackUsed = true;
+                assistantMessage = ChatMessage.assistant(FALLBACK_REPLY);
+                break;
+            }
+            boolean wantsTools = assistantMessage != null
+                && assistantMessage.getToolCalls() != null
+                && !assistantMessage.getToolCalls().isEmpty();
+            if (!wantsTools) break;
+            if (!toolsAllowed) {
+                log.warn("Model requested tools after cap/deadline; using fallback reply");
+                fallbackUsed = true;
+                assistantMessage = ChatMessage.assistant(
+                    assistantMessage.getContent() != null
+                        && !assistantMessage.getContent().isBlank()
+                        ? assistantMessage.getContent() : FALLBACK_REPLY);
+                break;
+            }
+            history.add(assistantMessage);
+            executeToolCalls(assistantMessage, history, context, seenToolCalls, toolsUsed);
+            if (System.currentTimeMillis() >= deadline) {
+                log.warn("Message deadline exceeded after tool round {}", round);
+                // loop once more with toolsAllowed=false for forced answer,
+                // unless that call itself would be too late
+                if (System.currentTimeMillis() > deadline + 30_000) {
+                    assistantMessage = ChatMessage.assistant(FALLBACK_REPLY);
+                    break;
+                }
+            }
         }
 
-        // No tools - save conversation and return response
-        conversationService.saveConversation(userPhone, history);
-        conversationService.addMessage(userPhone, assistantMessage);
-
-        // Auto-extract facts from conversation (async, non-blocking)
-        List<ChatMessage> recentMessages = new ArrayList<>(history);
-        recentMessages.add(assistantMessage);
-        memoryExtractionService.extractAndStore(recentMessages);
-
+        if (assistantMessage == null || assistantMessage.getContent() == null
+                || assistantMessage.getContent().isBlank()) {
+            fallbackUsed = true;
+            assistantMessage = ChatMessage.assistant(FALLBACK_REPLY);
+        }
+        autoLog(message.getText(), assistantMessage.getContent(), toolsUsed, fallbackUsed);
+        try {
+            conversationService.saveConversation(userPhone, history);
+            conversationService.addMessage(userPhone, assistantMessage);
+            List<ChatMessage> recent = new ArrayList<>(history);
+            recent.add(assistantMessage);
+            memoryExtractionService.extractAndStore(recent);
+        } catch (Exception e) {
+            log.error("Failed to save conversation (reply still sent): {}", e.getMessage());
+        }
         return assistantMessage.getContent();
     }
 
-    private String handleToolCalls(WhatsAppMessage message, List<ChatMessage> history,
-                                   ChatCompletionResponse gatewayResponse, ExecutionContext context) {
-        String userPhone = message.getFrom();
-
-        // Add assistant's tool_calls message to history
-        ChatMessage assistantMessage = gatewayResponse.getFirstMessage();
-        history.add(assistantMessage);
-
-        // Execute each tool and add results to history
+    private void executeToolCalls(ChatMessage assistantMessage, List<ChatMessage> history,
+                                  ExecutionContext context, Set<String> seenToolCalls, List<String> toolsUsed) {
         for (ToolCall toolCall : assistantMessage.getToolCalls()) {
             String toolName = toolCall.getFunction().getName();
             String argumentsJson = toolCall.getFunction().getArguments();
-
-            log.info("Executing tool: {} with args: {}", toolName, argumentsJson);
-
-            // Get tool from registry
-            Tool tool = toolRegistry.getTool(toolName);
-            if (tool == null) {
-                log.error("Unknown tool requested by LLM: {}", toolName);
-                ChatMessage errorResponse = ChatMessage.tool(
-                    toolCall.getId(),
-                    toolName,
-                    "Error: Unknown tool"
-                );
-                history.add(errorResponse);
+            String dedupeKey = toolName + ":" + argumentsJson;
+            if (!seenToolCalls.add(dedupeKey)) {
+                log.warn("Duplicate tool call suppressed: {}", dedupeKey);
+                history.add(ChatMessage.tool(toolCall.getId(), toolName,
+                    "Duplicate tool call suppressed. You already have this result. "
+                    + "Stop calling tools and answer Seth in plain text now."));
                 continue;
             }
-
-            // Parse arguments
+            toolsUsed.add(toolName);
+            log.info("Executing tool: {} with args: {}", toolName, argumentsJson);
+            Tool tool = toolRegistry.getTool(toolName);
+            if (tool == null) {
+                history.add(ChatMessage.tool(toolCall.getId(), toolName,
+                    "Error: Unknown tool. Answer in plain text."));
+                continue;
+            }
             Map<String, Object> arguments;
             try {
                 arguments = objectMapper.readValue(argumentsJson, Map.class);
             } catch (Exception e) {
-                log.error("Failed to parse tool arguments: {}", argumentsJson, e);
-                ChatMessage errorResponse = ChatMessage.tool(
-                    toolCall.getId(),
-                    toolName,
-                    "Error: Invalid arguments format"
-                );
-                history.add(errorResponse);
+                history.add(ChatMessage.tool(toolCall.getId(), toolName,
+                    "Error: Invalid arguments format. Answer in plain text."));
                 continue;
             }
-
-            // Update context with tool call ID
             ExecutionContext toolContext = context.toBuilder()
-                .toolCallId(toolCall.getId())
-                .build();
-
-            // Execute tool
-            ToolExecutionResult result = toolExecutor.execute(tool, arguments, toolContext);
-
-            // Convert result to tool response message
+                .toolCallId(toolCall.getId()).build();
+            ToolExecutionResult result;
+            try {
+                result = toolExecutor.execute(tool, arguments, toolContext);
+            } catch (Exception e) {
+                log.error("Tool {} threw: {}", toolName, e.getMessage());
+                history.add(ChatMessage.tool(toolCall.getId(), toolName,
+                    "Error: tool failed. Answer Seth in plain text with what you know."));
+                continue;
+            }
             String resultContent = result.isSuccess()
                 ? result.getOutput()
-                : "Error: " + result.getErrorMessage();
-
-            ChatMessage toolResponse = ChatMessage.tool(toolCall.getId(), toolName, resultContent);
-            history.add(toolResponse);
-
-            log.info("Tool {} executed with result: {}", toolName, result.isSuccess() ? "success" : "error");
+                : "Error: " + result.getErrorMessage()
+                    + ". Do not retry this tool; answer in plain text.";
+            history.add(ChatMessage.tool(toolCall.getId(), toolName, resultContent));
+            log.info("Tool {} executed with result: {}", toolName,
+                result.isSuccess() ? "success" : "error");
         }
+    }
 
-        // Send conversation with tool results back to gateway for next response
-        ChatCompletionRequest followUpRequest = ChatCompletionRequest.builder()
-            .messages(history)
-            .tools(toolRegistry.getToolDefinitionsForGateway())
-            .build();
-
-        ChatCompletionResponse followUpResponse = gatewayClient.chat(followUpRequest);
-        ChatMessage followUpMessage = followUpResponse.getFirstMessage();
-
-        // Check if LLM wants to call MORE tools (multi-turn tool calling)
-        if (followUpMessage.getToolCalls() != null && !followUpMessage.getToolCalls().isEmpty()) {
-            log.info("LLM requesting additional tools - continuing multi-turn execution");
-            // Recursively handle more tool calls
-            return handleToolCalls(message, history, followUpResponse, context);
+    /** Handover: sync script touches /app/data/.handoff-fresh; clear stale
+     *  conversation so Ezra starts with system+handoff only. */
+    private void consumeHandoffFreshFlag(String userPhone) {
+        try {
+            Path flag = Path.of(System.getenv().getOrDefault("HANDOFF_FRESH_FLAG", "/app/data/.handoff-fresh"));
+            if (Files.isRegularFile(flag)) {
+                Files.deleteIfExists(flag);
+                conversationService.clearConversation(userPhone);
+                log.info("Handoff fresh flag consumed; conversation cleared");
+            }
+        } catch (Exception e) {
+            log.warn("Handoff fresh flag check failed: {}", e.getMessage());
         }
+    }
 
-        // No more tool calls - save final conversation and return response
-        conversationService.saveConversation(userPhone, history);
-        conversationService.addMessage(userPhone, followUpMessage);
+    /** Auto-log in code (model never reliably wrote it). Never blocks reply. */
+    private void autoLog(String incoming, String reply, List<String> tools, boolean fallback) {
+        try {
+            Path f = Path.of(System.getenv().getOrDefault("EZRA_LOG_FILE", "/app/data/ezra-log.md"));
+            if (f.getParent() != null) Files.createDirectories(f.getParent());
+            String ts = ZonedDateTime.now(ZoneId.of("America/New_York"))
+                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z"));
+            String entry = "\n## " + ts + (fallback ? " [FALLBACK]" : "") + "\n"
+                + "- Seth: " + trunc(incoming, 500) + "\n"
+                + "- Ezra: " + trunc(reply, 1000) + "\n"
+                + "- Tools: " + (tools.isEmpty() ? "none" : String.join(", ", tools)) + "\n";
+            Files.writeString(f, entry, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception e) {
+            log.warn("ezra-log append failed: {}", e.getMessage());
+        }
+    }
 
-        // Auto-extract facts from conversation (async, non-blocking)
-        List<ChatMessage> recentMessages = new ArrayList<>(history);
-        recentMessages.add(followUpMessage);
-        memoryExtractionService.extractAndStore(recentMessages);
-
-        return followUpMessage.getContent();
+    private static String trunc(String s, int max) {
+        if (s == null) return "";
+        String one = s.replaceAll("\\s+", " ").trim();
+        return one.length() <= max ? one : one.substring(0, max) + "...";
     }
 
     /**

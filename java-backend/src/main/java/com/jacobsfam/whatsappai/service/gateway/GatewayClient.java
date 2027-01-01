@@ -21,6 +21,7 @@ public class GatewayClient {
     private final String baseUrl;
     private final ObjectMapper objectMapper;
     private final CircuitBreaker circuitBreaker;
+    private final int timeoutSeconds;
 
     public GatewayClient(
             @Value("${gateway.base-url}") String baseUrl,
@@ -28,15 +29,26 @@ public class GatewayClient {
             ObjectMapper objectMapper,
             CircuitBreakerRegistry circuitBreakerRegistry) {
         this.baseUrl = baseUrl;
+        this.timeoutSeconds = timeoutSeconds;
         this.objectMapper = objectMapper;
         this.httpClient = new OkHttpClient.Builder()
                 .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
-                .connectTimeout(10, TimeUnit.SECONDS)
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(timeoutSeconds + 5L, TimeUnit.SECONDS)  // hard cap incl. body read
                 .build();
         this.circuitBreaker = circuitBreakerRegistry.circuitBreaker("gateway");
     }
 
     public ChatCompletionResponse chat(ChatCompletionRequest request) {
+        return chat(request, timeoutSeconds);
+    }
+
+    /** Per-call timeout: final forced-answer call gets ~90s, tool rounds 45s. */
+    public ChatCompletionResponse chat(ChatCompletionRequest request, int callTimeoutSeconds) {
+        OkHttpClient client = httpClient.newBuilder()
+                .readTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+                .callTimeout(callTimeoutSeconds + 5L, TimeUnit.SECONDS)
+                .build();
         return circuitBreaker.executeSupplier(() -> {
             try {
                 String json = objectMapper.writeValueAsString(request);
@@ -50,7 +62,7 @@ public class GatewayClient {
                         .post(RequestBody.create(json, MediaType.get("application/json")))
                         .build();
 
-                try (Response response = httpClient.newCall(httpRequest).execute()) {
+                try (Response response = client.newCall(httpRequest).execute()) {
                     if (!response.isSuccessful()) {
                         throw new GatewayException("Gateway returned " + response.code());
                     }
